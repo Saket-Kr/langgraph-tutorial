@@ -9,6 +9,7 @@ WHAT YOU'LL LEARN:
   - Building a supervisor that routes to specialist agents
   - Each specialist as a subgraph with its own tools
   - The supervisor controlling flow with conditional edges
+  - Tracking delegation history to prevent infinite loops
   - Manual implementation (understanding how it works under the hood)
 
 BUILDS ON: Phase 2/03 (subgraphs), Phase 2/01 (ReAct loop)
@@ -26,13 +27,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import operator
 from typing import Annotated, TypedDict, Literal
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AnyMessage
+from pydantic import BaseModel, Field
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AnyMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.checkpoint.memory import MemorySaver
-from config import get_llm
+from config import get_llm, fix_messages
 
 
 llm = get_llm()
@@ -86,65 +88,160 @@ writer_tools = [format_as_markdown, summarize_text]
 # Step 2: Build the Supervisor (Manual Implementation)
 # =============================================================================
 # The supervisor is the orchestrator. It:
-#   1. Reads the user's request
+#   1. Reads the user's request and delegation history
 #   2. Decides which specialist to invoke (or responds directly)
 #   3. Reads the specialist's output
 #   4. Decides the next step (another specialist, or final response)
 #
 # We implement this manually to understand the pattern deeply.
 # This is what libraries like langgraph-supervisor automate.
+#
+# KEY DESIGN: We track `delegations` (list of completed delegations) in
+# state so the supervisor has explicit context about what's already been done.
+# Without this, the LLM tends to loop — it re-delegates to the same agent
+# because it doesn't realize the work is already done.
 
 # Shared state across the multi-agent system
 class SupervisorState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
-    next_agent: str  # Which agent should run next
+    next_agent: str                                              # Which agent should run next
+    delegations: Annotated[list[str], operator.add]              # Track completed delegations
 
 
-# The supervisor's system prompt — tells it about available specialists
-SUPERVISOR_PROMPT = SystemMessage(content="""You are a supervisor managing a team of specialists.
+MAX_DELEGATIONS = 4  # Safety: prevent infinite loops
 
-Available specialists:
-- "researcher": Has web search and fact-checking tools. Use for gathering information.
-- "writer": Has text formatting and summarization tools. Use for writing/formatting.
 
-Given a user request, decide which specialist should handle it.
-You can delegate to one specialist at a time.
-After seeing a specialist's response, you can:
-1. Delegate to another specialist (e.g., research first, then write)
-2. Provide a final response to the user
+class Decision(BaseModel):
+    """Supervisor's routing decision."""
+    next: Literal["researcher", "writer", "FINISH"] = Field(
+        description="Which specialist to route to, or FINISH to respond directly"
+    )
+    reasoning: str = Field(
+        description="Brief explanation of why this routing was chosen"
+    )
 
-Respond with your decision or final answer.""")
+
+def build_supervisor_prompt(delegations: list[str]) -> str:
+    """
+    Build a dynamic supervisor prompt that includes delegation history.
+
+    This is critical: without explicit history of what's already been done,
+    the LLM tends to re-delegate to the same specialist endlessly.
+    """
+    history = ""
+    if delegations:
+        history = (
+            "\n\nALREADY COMPLETED DELEGATIONS (do NOT repeat these):\n"
+            + "\n".join(f"  - {d}" for d in delegations)
+            + "\n\nIMPORTANT: If all necessary work is done, you MUST choose FINISH."
+        )
+
+    return (
+        "You are a supervisor managing a team of specialists.\n\n"
+        "Available specialists:\n"
+        '- "researcher": Has web search and fact-checking tools. Use for gathering information.\n'
+        '- "writer": Has text formatting and summarization tools. Use for writing/formatting.\n\n'
+        "Given a user request, decide which specialist should handle it next.\n"
+        "You can delegate to one specialist at a time.\n"
+        "After a specialist completes their work, decide:\n"
+        '1. Delegate to ANOTHER specialist for additional work\n'
+        '2. Choose "FINISH" if you have enough information to respond\n\n'
+        "RULES:\n"
+        "- Do NOT delegate to a specialist that has already completed their work.\n"
+        '- If no more specialists are needed, choose "FINISH".\n'
+        "- For a simple research task, one researcher delegation is usually enough.\n"
+        f"{history}"
+    )
+
+
+def filter_for_supervisor(messages: list) -> list:
+    """
+    Filter messages so the supervisor sees a clean conversation.
+
+    The supervisor doesn't need to see ToolMessages or AI messages that
+    only contain tool_calls (no text content). Including them confuses
+    with_structured_output because the model tries to parse tool-call
+    schemas instead of producing the Decision format.
+
+    We keep:
+      - HumanMessage (user turns)
+      - AIMessage with actual text content (specialist summaries, delegation notes)
+      - SystemMessage (prompts)
+    We drop:
+      - ToolMessage (raw tool results — internal to specialists)
+      - AIMessage with only tool_calls and no content
+    """
+    filtered = []
+    for msg in messages:
+        if isinstance(msg, ToolMessage):
+            continue
+        if isinstance(msg, AIMessage) and not msg.content and getattr(msg, "tool_calls", None):
+            continue
+        # Strip tool_calls from AI messages that also have content —
+        # the supervisor doesn't need them and they confuse structured output.
+        if isinstance(msg, AIMessage) and msg.content and getattr(msg, "tool_calls", None):
+            msg = AIMessage(content=msg.content)
+        filtered.append(msg)
+    return filtered
 
 
 def supervisor_node(state: SupervisorState) -> dict:
     """
     The supervisor: decides which specialist to route to, or responds directly.
 
-    Uses structured output to make a clear routing decision.
+    Uses structured output (via function_calling method) for routing decisions.
+    Includes delegation history in the prompt so the model knows what's done.
     """
-    from pydantic import BaseModel, Field
+    delegations = state.get("delegations", [])
 
-    class Decision(BaseModel):
-        """Supervisor's routing decision."""
-        next: Literal["researcher", "writer", "FINISH"] = Field(
-            description="Which specialist to route to, or FINISH to respond directly"
-        )
-        reasoning: str = Field(
-            description="Brief explanation of why this routing was chosen"
-        )
+    # Safety: force FINISH if we've exceeded max delegations
+    if len(delegations) >= MAX_DELEGATIONS:
+        print(f"  [supervisor] Max delegations ({MAX_DELEGATIONS}) reached — forcing FINISH")
+        clean_messages = filter_for_supervisor(state["messages"])
+        final_response = llm.invoke(fix_messages([
+            SystemMessage(content="Provide the final response to the user based on the conversation so far."),
+        ] + clean_messages))
+        return {
+            "messages": [final_response],
+            "next_agent": "FINISH",
+        }
 
-    structured_llm = llm.with_structured_output(Decision)
+    # Build dynamic prompt with delegation history
+    prompt = SystemMessage(content=build_supervisor_prompt(delegations))
 
-    messages = [SUPERVISOR_PROMPT] + state["messages"]
-    decision = structured_llm.invoke(messages)
+    # Use method="function_calling" — more compatible with OpenAI-compatible
+    # servers than the default "json_schema" method. Function calling uses
+    # tool_calls under the hood, which most servers implement well.
+    structured_llm = llm.with_structured_output(Decision, method="function_calling")
+
+    # Filter out ToolMessages and tool-call-only AI messages
+    clean_messages = filter_for_supervisor(state["messages"])
+    messages = [prompt] + clean_messages
+
+    try:
+        decision = structured_llm.invoke(fix_messages(messages))
+    except Exception as e:
+        print(f"  [supervisor] Structured output failed ({e}) — defaulting to FINISH")
+        decision = None
+
+    # Fallback: if structured output returns None, default to FINISH
+    if decision is None:
+        print(f"  [supervisor] No decision parsed — defaulting to FINISH")
+        final_response = llm.invoke(fix_messages([
+            SystemMessage(content="Provide the final response to the user based on the conversation so far."),
+        ] + clean_messages))
+        return {
+            "messages": [final_response],
+            "next_agent": "FINISH",
+        }
 
     print(f"  [supervisor] Decision: {decision.next} — {decision.reasoning}")
 
     if decision.next == "FINISH":
-        # Generate a final response
-        final_response = llm.invoke(messages + [
+        # Generate a final response using the filtered messages
+        final_response = llm.invoke(fix_messages(messages + [
             HumanMessage(content="Now provide the final response to the user based on the conversation so far.")
-        ])
+        ]))
         return {
             "messages": [final_response],
             "next_agent": "FINISH",
@@ -166,10 +263,10 @@ def make_agent_node(name: str, tools: list, system_message: str):
     Factory function that creates a specialist agent node.
 
     Each specialist:
-    1. Gets the conversation history
+    1. Gets the conversation history (filtered to relevant messages)
     2. Has access to its own tools
     3. Runs a single LLM call (with tool binding)
-    4. Returns its response
+    4. Returns its response + records a delegation in state
 
     For simplicity, each specialist does one LLM call + tool execution.
     In a more complex system, each could be a full ReAct loop.
@@ -180,7 +277,10 @@ def make_agent_node(name: str, tools: list, system_message: str):
 
     def agent_node(state: SupervisorState) -> dict:
         messages = [agent_prompt] + state["messages"]
-        response = agent_llm.invoke(messages)
+        response = agent_llm.invoke(fix_messages(messages))
+
+        # Record this delegation
+        delegation_record = f"{name} completed"
 
         # If the agent wants to use tools, execute them
         if response.tool_calls:
@@ -190,13 +290,35 @@ def make_agent_node(name: str, tools: list, system_message: str):
 
             # Call LLM again with tool results to get a final response
             follow_up = agent_llm.invoke(
-                messages + [response] + tool_results
+                fix_messages(messages + [response] + tool_results)
             )
-            print(f"  [{name}] Used tools: {[tc['name'] for tc in response.tool_calls]}")
-            return {"messages": [response] + tool_results + [follow_up]}
+            tool_names = [tc['name'] for tc in response.tool_calls]
+            print(f"  [{name}] Used tools: {tool_names}")
+            delegation_record = f"{name} completed (used: {', '.join(tool_names)})"
+
+            # Add a clear marker message so the supervisor sees that this
+            # specialist finished. Without this, the model may re-delegate
+            # because it doesn't notice the specialist already ran.
+            marker = HumanMessage(content=(
+                f"[SYSTEM: The {name} specialist has completed their work above. "
+                f"Do NOT delegate to {name} again unless absolutely necessary. "
+                f"Consider delegating to a different specialist or choosing FINISH.]"
+            ))
+            return {
+                "messages": [response] + tool_results + [follow_up, marker],
+                "delegations": [delegation_record],
+            }
         else:
             print(f"  [{name}] Responded directly (no tools)")
-            return {"messages": [response]}
+            marker = HumanMessage(content=(
+                f"[SYSTEM: The {name} specialist has completed their work above. "
+                f"Do NOT delegate to {name} again unless absolutely necessary. "
+                f"Consider delegating to a different specialist or choosing FINISH.]"
+            ))
+            return {
+                "messages": [response, marker],
+                "delegations": [delegation_record],
+            }
 
     return agent_node
 
@@ -270,6 +392,7 @@ if __name__ == "__main__":
         {
             "messages": [HumanMessage(content="Research the benefits of microservices architecture")],
             "next_agent": "",
+            "delegations": [],
         },
         config=config,
     )
@@ -288,6 +411,7 @@ if __name__ == "__main__":
                 content="Research WebSocket protocol and write a formatted summary report"
             )],
             "next_agent": "",
+            "delegations": [],
         },
         config=config,
     )

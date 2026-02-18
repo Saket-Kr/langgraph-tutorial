@@ -41,7 +41,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.checkpoint.memory import MemorySaver
-from config import get_llm
+from config import get_llm, fix_messages
 
 
 llm = get_llm()
@@ -150,7 +150,7 @@ def make_swarm_agent(name: str, tools: list, system_prompt: str):
 
     def agent_node(state: SwarmState) -> dict:
         messages = [prompt] + state["messages"]
-        response = agent_llm.invoke(messages)
+        response = agent_llm.invoke(fix_messages(messages))
 
         if not response.tool_calls:
             print(f"  [{name}] Final response")
@@ -173,7 +173,7 @@ def make_swarm_agent(name: str, tools: list, system_prompt: str):
 
         # Call LLM again with tool results
         follow_up = agent_llm.invoke(
-            messages + [response] + tool_results["messages"]
+            fix_messages(messages + [response] + tool_results["messages"])
         )
         return {"messages": [response] + tool_results["messages"] + [follow_up]}
 

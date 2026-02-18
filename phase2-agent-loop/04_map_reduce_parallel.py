@@ -79,7 +79,10 @@ def generate_subtopics(state: MapReduceState) -> dict:
             description="List of 3-4 subtopics to research about the main topic"
         )
 
-    structured_llm = llm.with_structured_output(Subtopics)
+    # method="function_calling" uses tool_calls under the hood, which is
+    # more compatible with OpenAI-compatible servers than the default
+    # "json_schema" method that requires native structured output support.
+    structured_llm = llm.with_structured_output(Subtopics, method="function_calling")
     result = structured_llm.invoke(
         f"Break this topic into 3-4 distinct subtopics for research: '{state['topic']}'. "
         f"Each subtopic should cover a different aspect."

@@ -4,20 +4,35 @@ Shared LLM Configuration
 Central configuration for the locally hosted OpenAI-compatible LLM.
 All tutorial files import from here so you only configure the model once.
 
-To use a different model, either:
-  1. Edit the defaults below, or
-  2. Set environment variables: LLM_BASE_URL, LLM_API_KEY, LLM_MODEL
+Setup:
+  1. Copy .env.example to .env
+  2. Fill in your LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL
+  3. All tutorial files will pick up the config automatically
 """
 
 import os
+from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
+from langchain_core.messages import AnyMessage
+
+# Load .env file from the project root
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 # ---------------------------------------------------------------------------
-# Connection settings — edit these or override via environment variables
+# Connection settings — loaded from .env file or environment variables
 # ---------------------------------------------------------------------------
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://51.143.59.183:8040/v1")
-LLM_API_KEY = os.environ.get("LLM_API_KEY", "okagesamade")
-LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-20b")
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+LLM_MODEL = os.environ.get("LLM_MODEL", "")
+
+if not LLM_BASE_URL or not LLM_API_KEY or not LLM_MODEL:
+    raise RuntimeError(
+        "Missing LLM configuration. Create a .env file with:\n"
+        "  LLM_BASE_URL=http://your-server:port/v1\n"
+        "  LLM_API_KEY=your-api-key-here\n"
+        "  LLM_MODEL=your-model-name\n"
+        "See .env.example for reference."
+    )
 
 
 def get_llm(temperature: float = 0.0, **kwargs) -> ChatOpenAI:
@@ -38,6 +53,35 @@ def get_llm(temperature: float = 0.0, **kwargs) -> ChatOpenAI:
         temperature=temperature,
         **kwargs,
     )
+
+
+# ---------------------------------------------------------------------------
+# Compatibility fix for OpenAI-compatible servers
+# ---------------------------------------------------------------------------
+# Some self-hosted LLM servers (vLLM, llama.cpp, etc.) crash when an
+# assistant message has empty content="" alongside tool_calls.
+# This helper patches those messages before sending to the LLM.
+
+def fix_messages(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """
+    Fix empty-content AI messages that have tool_calls.
+
+    Some OpenAI-compatible servers can't handle content="" on assistant
+    messages that also have tool_calls. This replaces empty content with
+    a placeholder so the server doesn't crash.
+
+    Use this in any node that passes message history to the LLM.
+    """
+    fixed = []
+    for msg in messages:
+        if (
+            hasattr(msg, "tool_calls")
+            and msg.tool_calls
+            and (not msg.content or msg.content == "")
+        ):
+            msg = msg.model_copy(update={"content": "[Calling tools]"})
+        fixed.append(msg)
+    return fixed
 
 
 # ---------------------------------------------------------------------------

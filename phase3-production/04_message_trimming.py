@@ -30,7 +30,7 @@ import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from langchain_core.messages import (
-    HumanMessage, AIMessage, SystemMessage, trim_messages,
+    HumanMessage, AIMessage, SystemMessage, RemoveMessage, trim_messages,
 )
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.checkpoint.memory import MemorySaver
@@ -38,6 +38,15 @@ from config import get_llm
 
 
 llm = get_llm()
+
+
+# Some OpenAI-compatible servers don't expose a tokenizer for custom model
+# names. We use a simple estimator: ~4 characters per token is a reasonable
+# approximation for English text. In production with OpenAI models, you can
+# pass the LLM directly as token_counter and it will use tiktoken.
+def estimate_tokens(messages) -> int:
+    """Estimate token count: ~4 characters per token."""
+    return sum(len(msg.content) // 4 + 1 for msg in messages)
 
 
 # =============================================================================
@@ -79,11 +88,12 @@ def demo_trim_messages():
     print()
 
     # --- Strategy 1: Keep last N messages by token count ---
-    # Uses the LLM's tokenizer to count tokens accurately
+    # Uses our token estimator (~4 chars/token). With OpenAI models you
+    # can pass the LLM directly as token_counter for exact tiktoken counts.
     trimmed = trim_messages(
         messages,
         max_tokens=100,          # Keep ~100 tokens worth of messages
-        token_counter=llm,       # Use the LLM to count tokens
+        token_counter=estimate_tokens,       # Use the LLM to count tokens
         strategy="last",         # Keep the most recent messages
         include_system=True,     # Always keep the system message
         start_on="human",        # Start the kept messages on a human turn
@@ -115,7 +125,7 @@ def chatbot_with_trimming(state: MessagesState) -> dict:
     trimmed = trim_messages(
         state["messages"],
         max_tokens=200,          # Adjust based on your model's context window
-        token_counter=llm,
+        token_counter=estimate_tokens,
         strategy="last",
         include_system=True,
         start_on="human",
@@ -195,8 +205,14 @@ def summarize_history(state: MessagesState) -> dict:
     """
     Compress older messages into a summary.
 
-    Keeps the system message and last 4 messages intact.
-    Everything in between gets summarized into one SystemMessage.
+    Keeps the last 4 messages intact. Everything older gets summarized
+    into one SystemMessage. Uses RemoveMessage to explicitly delete
+    old messages from state.
+
+    IMPORTANT: With the add_messages reducer, returning new messages
+    APPENDS them — it doesn't replace the list. To actually remove old
+    messages, you must return RemoveMessage objects with the IDs of
+    messages to delete. This is a common gotcha!
     """
     messages = state["messages"]
     print(f"  [summarize] {len(messages)} messages — summarizing older ones")
@@ -215,22 +231,25 @@ def summarize_history(state: MessagesState) -> dict:
         f"Capture key facts (names, preferences, topics discussed):\n\n{summary_text}"
     )
 
-    # Replace old messages with a summary message
     summary_message = SystemMessage(
         content=f"[Summary of earlier conversation]: {summary_response.content}"
     )
 
     print(f"  [summarize] Compressed {len(to_summarize)} messages into 1 summary")
 
-    # Return the new message list: summary + recent messages
-    # NOTE: We use the special RemoveMessage pattern or just return the new list.
-    # Here we return the full replacement list.
-    return {"messages": [summary_message] + list(to_keep)}
+    # Step 1: Remove old messages by ID
+    # Step 2: Add the new summary message
+    # The to_keep messages stay untouched (we don't return them again).
+    removals = [RemoveMessage(id=msg.id) for msg in to_summarize]
+    return {"messages": removals + [summary_message]}
+
+
+BRIEF_PROMPT = SystemMessage(content="You are a helpful assistant. Keep answers to 1-2 sentences.")
 
 
 def chatbot_node(state: MessagesState) -> dict:
     """Standard chatbot node — calls the LLM with current messages."""
-    response = llm.invoke(state["messages"])
+    response = llm.invoke([BRIEF_PROMPT] + state["messages"])
     return {"messages": [response]}
 
 

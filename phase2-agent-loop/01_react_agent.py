@@ -28,7 +28,7 @@ from typing import Annotated
 from langchain_core.messages import ToolMessage, SystemMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END, MessagesState
-from config import get_llm
+from config import get_llm, fix_messages
 
 
 # =============================================================================
@@ -113,7 +113,7 @@ def call_llm(state: MessagesState) -> dict:
     """
     # Prepend the system prompt to guide behavior
     messages = [SYSTEM_PROMPT] + state["messages"]
-    response = llm_with_tools.invoke(messages)
+    response = llm_with_tools.invoke(fix_messages(messages))
 
     # Log what the LLM decided
     if response.tool_calls:

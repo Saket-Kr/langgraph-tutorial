@@ -26,7 +26,7 @@ from langchain_core.messages import AnyMessage, ToolMessage, SystemMessage, Huma
 from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
-from config import get_llm
+from config import get_llm, fix_messages
 
 
 # =============================================================================
@@ -110,7 +110,7 @@ If a tool keeps failing after multiple attempts, apologize and explain what happ
 def call_llm(state: AgentState) -> dict:
     """Call the LLM with the full message history."""
     messages = [SYSTEM_PROMPT] + state["messages"]
-    response = llm_with_tools.invoke(messages)
+    response = llm_with_tools.invoke(fix_messages(messages))
 
     if response.tool_calls:
         names = [tc["name"] for tc in response.tool_calls]

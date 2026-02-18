@@ -36,7 +36,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode, tools_condition
-from config import get_llm
+from config import get_llm, fix_messages
 
 
 llm = get_llm()
@@ -77,13 +77,17 @@ ANALYST_PROMPT = SystemMessage(content="""You are a data analyst agent. You have
 - query_database: Run SQL queries on the analytics database
 - create_chart: Create visualizations
 
-When asked a question, query the relevant data, analyze it, and provide insights.
-Always back up your analysis with actual data from queries.""")
+When asked a question:
+1. Query relevant data using query_database
+2. Analyze the results
+3. Provide your insights as a final text response (do NOT call more tools after analyzing)
+
+Keep responses concise. After getting tool results, provide your analysis directly.""")
 
 
 def analyst_call_llm(state: MessagesState) -> dict:
     messages = [ANALYST_PROMPT] + state["messages"]
-    response = analyst_llm.invoke(messages)
+    response = analyst_llm.invoke(fix_messages(messages))
     return {"messages": [response]}
 
 
@@ -134,9 +138,15 @@ def data_analyst(question: str) -> str:
 
     # Run the analyst agent with the question
     # Each call starts a fresh conversation (no shared history)
-    result = analyst_agent.invoke({
-        "messages": [HumanMessage(content=question)]
-    })
+    # Recursion limit prevents infinite tool-calling loops — the inner
+    # agent gets at most a few LLM↔tool round-trips before stopping.
+    try:
+        result = analyst_agent.invoke(
+            {"messages": [HumanMessage(content=question)]},
+            {"recursion_limit": 10},
+        )
+    except Exception as e:
+        return f"Analysis failed: {e}"
 
     # Extract the final answer from the inner agent's messages
     final_messages = result["messages"]
@@ -188,7 +198,7 @@ You can chain actions: analyze data, then email the results, etc.""")
 
 def manager_call_llm(state: MessagesState) -> dict:
     messages = [MANAGER_PROMPT] + state["messages"]
-    response = manager_llm.invoke(messages)
+    response = manager_llm.invoke(fix_messages(messages))
     return {"messages": [response]}
 
 

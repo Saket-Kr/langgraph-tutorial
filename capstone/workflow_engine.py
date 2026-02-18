@@ -31,7 +31,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
-from config import get_llm
+from config import get_llm, fix_messages
 from capstone.prompts import PLANNER_PROMPT, EXECUTOR_PROMPT, RECOVERY_PROMPT, SUMMARY_PROMPT
 from capstone.tools import ALL_TOOLS
 
@@ -91,7 +91,10 @@ def plan_node(state: WorkflowState) -> dict:
     """
     print(f"\n  [PLAN] Generating plan for: '{state['request']}'")
 
-    structured_llm = llm.with_structured_output(Plan)
+    # Use method="function_calling" for better compatibility with
+    # OpenAI-compatible servers (the default "json_schema" method
+    # requires native structured output support).
+    structured_llm = llm.with_structured_output(Plan, method="function_calling")
     plan = structured_llm.invoke(
         PLANNER_PROMPT.format(request=state["request"])
     )
@@ -153,10 +156,10 @@ def execute_step_node(state: WorkflowState) -> dict:
 
     try:
         # Call LLM — it may decide to use a tool
-        response = executor_llm.invoke([
+        response = executor_llm.invoke(fix_messages([
             SystemMessage(content=prompt),
             HumanMessage(content=f"Execute step {step_idx + 1}: {current_step}"),
-        ])
+        ]))
 
         # If the LLM wants to use tools, execute them
         output = response.content or ""
@@ -288,7 +291,13 @@ checkpointer = MemorySaver()
 workflow_engine = graph_builder.compile(checkpointer=checkpointer)
 
 print("=== Workflow Execution Engine ===")
-workflow_engine.get_graph().print_ascii()
+# Note: print_ascii() can fail on graphs with self-loops (execute_step → execute_step)
+# due to a bug in grandalf's layout engine. We catch and print the graph structure instead.
+try:
+    workflow_engine.get_graph().print_ascii()
+except (ValueError, Exception):
+    print("  START → plan → execute_step → check_progress ──┬──→ execute_step (loop)")
+    print("                                                  └──→ summarize → END")
 print()
 
 

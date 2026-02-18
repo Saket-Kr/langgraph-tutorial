@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode, tools_condition
-from config import get_llm
+from config import get_llm, fix_messages
 
 
 # =============================================================================
@@ -88,7 +88,9 @@ llm_with_tools = llm.bind_tools(tools)
 
 def call_llm(state: MessagesState) -> dict:
     """Call the LLM with the full message history + tool definitions."""
-    response = llm_with_tools.invoke(state["messages"])
+    # fix_messages patches empty-content AI messages that have tool_calls —
+    # some OpenAI-compatible servers can't handle content="" alongside tool_calls.
+    response = llm_with_tools.invoke(fix_messages(state["messages"]))
     # Return the AI message — MessagesState auto-appends it to the list
     return {"messages": [response]}
 

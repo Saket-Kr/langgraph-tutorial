@@ -30,7 +30,7 @@ from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.checkpoint.memory import MemorySaver
-from config import get_llm
+from config import get_llm, fix_messages
 
 
 # =============================================================================
@@ -65,7 +65,7 @@ SYSTEM_PROMPT = SystemMessage(content="You are a helpful assistant with tools. B
 
 def call_llm(state: MessagesState) -> dict:
     messages = [SYSTEM_PROMPT] + state["messages"]
-    response = llm_with_tools.invoke(messages)
+    response = llm_with_tools.invoke(fix_messages(messages))
     return {"messages": [response]}
 
 
